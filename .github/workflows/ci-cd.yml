@@ -10,6 +10,7 @@ on:
 permissions:
   id-token: write
   contents: read
+  packages: write
 
 jobs:
   verify:
@@ -66,15 +67,24 @@ jobs:
       - name: Inloggen bij Azure Container Registry
         run: az acr login --name "${{ vars.ACR_NAME }}"
 
+      - name: Inloggen bij GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
       - name: API-image bouwen en pushen
         run: |
-          docker build -f PortfolioBackend/Dockerfile -t "${{ vars.ACR_LOGIN_SERVER }}/portfolio-api:${{ steps.meta.outputs.tag }}" .
+          docker build -f PortfolioBackend/Dockerfile \
+            -t "${{ vars.ACR_LOGIN_SERVER }}/portfolio-api:${{ steps.meta.outputs.tag }}" \
+            -t "ghcr.io/msgmarketing/portfolio-api:${{ steps.meta.outputs.tag }}" .
           docker push "${{ vars.ACR_LOGIN_SERVER }}/portfolio-api:${{ steps.meta.outputs.tag }}"
+          docker push "ghcr.io/msgmarketing/portfolio-api:${{ steps.meta.outputs.tag }}"
 
       - name: Web-image bouwen en pushen
         run: |
-          docker build -f frontend/Dockerfile -t "${{ vars.ACR_LOGIN_SERVER }}/portfolio-web:${{ steps.meta.outputs.tag }}" .
+          docker build -f frontend/Dockerfile \
+            -t "${{ vars.ACR_LOGIN_SERVER }}/portfolio-web:${{ steps.meta.outputs.tag }}" \
+            -t "ghcr.io/msgmarketing/portfolio-web:${{ steps.meta.outputs.tag }}" .
           docker push "${{ vars.ACR_LOGIN_SERVER }}/portfolio-web:${{ steps.meta.outputs.tag }}"
+          docker push "ghcr.io/msgmarketing/portfolio-web:${{ steps.meta.outputs.tag }}"
 
   deploy:
     name: Uitrollen naar Azure Container Apps
@@ -95,11 +105,11 @@ jobs:
           az containerapp update \
             --name "${{ vars.API_APP }}" \
             --resource-group "${{ vars.RESOURCE_GROUP }}" \
-            --image "${{ vars.ACR_LOGIN_SERVER }}/portfolio-api:${{ needs.publish.outputs.image_tag }}"
+            --image "ghcr.io/msgmarketing/portfolio-api:${{ needs.publish.outputs.image_tag }}"
 
       - name: Web Container App bijwerken
         run: |
           az containerapp update \
             --name "${{ vars.WEB_APP }}" \
             --resource-group "${{ vars.RESOURCE_GROUP }}" \
-            --image "${{ vars.ACR_LOGIN_SERVER }}/portfolio-web:${{ needs.publish.outputs.image_tag }}"
+            --image "ghcr.io/msgmarketing/portfolio-web:${{ needs.publish.outputs.image_tag }}"
