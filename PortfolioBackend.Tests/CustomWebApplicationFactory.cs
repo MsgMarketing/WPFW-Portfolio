@@ -1,6 +1,9 @@
+using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Mvc.Testing.Handlers;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -16,14 +19,14 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        builder.UseEnvironment("Testing");
+
         builder.ConfigureServices(services =>
         {
-            // Verwijder alle bestaande EF Core 9 SqlServer/DbContext-configuraties voor AppDbContext
             services.RemoveAll<DbContextOptions<AppDbContext>>();
             services.RemoveAll<DbContextOptions>();
             services.RemoveAll<IDbContextOptionsConfiguration<AppDbContext>>();
 
-            // Maak een gedeelde SQLite In-Memory verbinding die open blijft tijdens de tests
             _connection = new SqliteConnection("DataSource=:memory:");
             _connection.Open();
 
@@ -32,7 +35,6 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
                 options.UseSqlite(_connection);
             });
 
-            // Bouw een tijdelijke ServiceProvider om schema & rollen/testusers aan te maken
             var sp = services.BuildServiceProvider();
             using var scope = sp.CreateScope();
             var scopedServices = scope.ServiceProvider;
@@ -83,6 +85,13 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
 
     public HttpClient CreateCookieClient()
     {
+        var cookieHandler = new CookieContainerHandler();
+        var csrfHandler = new CsrfDelegatingHandler(cookieHandler);
+        return CreateDefaultClient(cookieHandler, csrfHandler);
+    }
+
+    public HttpClient CreateRawCookieClient()
+    {
         return CreateClient(new WebApplicationFactoryClientOptions
         {
             BaseAddress = new Uri("https://localhost"),
@@ -96,6 +105,61 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
         if (disposing)
         {
             _connection?.Dispose();
+        }
+    }
+
+    private sealed class CsrfDelegatingHandler : DelegatingHandler
+    {
+        private readonly CookieContainerHandler _cookieHandler;
+
+        public CsrfDelegatingHandler(CookieContainerHandler cookieHandler)
+        {
+            _cookieHandler = cookieHandler;
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            if (request.Method != HttpMethod.Get &&
+                request.Method != HttpMethod.Head &&
+                request.Method != HttpMethod.Options &&
+                !request.Headers.Contains("X-CSRF-TOKEN"))
+            {
+                var csrfUri = new Uri(request.RequestUri!, "/api/security/csrf");
+                using var csrfRequest = new HttpRequestMessage(HttpMethod.Get, csrfUri);
+                if (request.Headers.TryGetValues("Cookie", out var reqCookies))
+                {
+                    csrfRequest.Headers.TryAddWithoutValidation("Cookie", reqCookies);
+                }
+
+                using var csrfResponse = await base.SendAsync(csrfRequest, cancellationToken);
+                if (csrfResponse.IsSuccessStatusCode)
+                {
+                    if (csrfResponse.Headers.TryGetValues("Set-Cookie", out var setCookies))
+                    {
+                        foreach (var setCookie in setCookies)
+                        {
+                            _cookieHandler.Container.SetCookies(csrfUri, setCookie);
+                        }
+
+                        var updatedCookieHeader = _cookieHandler.Container.GetCookieHeader(request.RequestUri!);
+                        request.Headers.Remove("Cookie");
+                        if (!string.IsNullOrEmpty(updatedCookieHeader))
+                        {
+                            request.Headers.TryAddWithoutValidation("Cookie", updatedCookieHeader);
+                        }
+                    }
+
+                    var json = await csrfResponse.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: cancellationToken);
+                    if (json.TryGetProperty("token", out var tokenProp))
+                    {
+                        request.Headers.Add("X-CSRF-TOKEN", tokenProp.GetString());
+                    }
+                }
+            }
+
+            return await base.SendAsync(request, cancellationToken);
         }
     }
 }

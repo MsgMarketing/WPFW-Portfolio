@@ -1,0 +1,46 @@
+services:
+  db:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Developer"
+      MSSQL_SA_PASSWORD: ${DB_PASSWORD:?Vul DB_PASSWORD in .env in}
+    volumes:
+      - portfolio-sql-data:/var/opt/mssql
+    ports:
+      - "127.0.0.1:14333:1433"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q \"SELECT 1\" -C -b || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  api:
+    build:
+      context: .
+      dockerfile: PortfolioBackend/Dockerfile
+      args:
+        API_PROJECT: PortfolioBackend/PortfolioBackend.csproj
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__DefaultConnection: "Server=db,1433;Database=PortfolioDb;User Id=sa;Password=${DB_PASSWORD};TrustServerCertificate=True;"
+      SeedUsers__EditorPassword: ${SEED_EDITOR_PASSWORD:?Vul SEED_EDITOR_PASSWORD in .env in}
+      SeedUsers__AdminPassword: ${SEED_ADMIN_PASSWORD:?Vul SEED_ADMIN_PASSWORD in .env in}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      API_ORIGIN: http://api:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - api
+
+volumes:
+  portfolio-sql-data:

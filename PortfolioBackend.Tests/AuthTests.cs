@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using PortfolioBackend.Models.DTOs;
@@ -18,7 +19,6 @@ public class AuthTests : IClassFixture<CustomWebApplicationFactory>
     [Fact]
     public async Task Register_ValidUser_ReturnsOkAndAssignsOnlyGastRole()
     {
-        // Arrange
         var client = _factory.CreateCookieClient();
         var registerDto = new RegisterDto
         {
@@ -26,10 +26,8 @@ public class AuthTests : IClassFixture<CustomWebApplicationFactory>
             Password = "Welkom123!"
         };
 
-        // Act
         var response = await client.PostAsJsonAsync("/api/auth/register", registerDto);
 
-        // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
         using var scope = _factory.Services.CreateScope();
@@ -47,7 +45,6 @@ public class AuthTests : IClassFixture<CustomWebApplicationFactory>
     [Fact]
     public async Task Login_ValidCredentials_ReturnsOkAndSetsAuthCookie()
     {
-        // Arrange
         var client = _factory.CreateCookieClient();
         var loginDto = new LoginDto
         {
@@ -55,19 +52,16 @@ public class AuthTests : IClassFixture<CustomWebApplicationFactory>
             Password = "Test123!"
         };
 
-        // Act
         var response = await client.PostAsJsonAsync("/api/auth/login", loginDto);
 
-        // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.True(response.Headers.TryGetValues("Set-Cookie", out var cookies));
-        Assert.Contains(cookies, c => c.Contains(".AspNetCore.Identity.Application"));
+        Assert.Contains(cookies, c => c.Contains("Portfolio.Session"));
     }
 
     [Fact]
     public async Task Login_InvalidPassword_ReturnsUnauthorized()
     {
-        // Arrange
         var client = _factory.CreateCookieClient();
         var loginDto = new LoginDto
         {
@@ -75,10 +69,59 @@ public class AuthTests : IClassFixture<CustomWebApplicationFactory>
             Password = "VerkeerdWachtwoord123!"
         };
 
-        // Act
         var response = await client.PostAsJsonAsync("/api/auth/login", loginDto);
 
-        // Assert
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Me_AuthenticatedUser_ReturnsOkWithEmailAndRoles()
+    {
+        var client = _factory.CreateCookieClient();
+        var loginResponse = await client.PostAsJsonAsync("/api/auth/login", new LoginDto
+        {
+            Email = "editor@test.local",
+            Password = "Test123!"
+        });
+        loginResponse.EnsureSuccessStatusCode();
+
+        var meResponse = await client.GetAsync("/api/auth/me");
+
+        Assert.Equal(HttpStatusCode.OK, meResponse.StatusCode);
+        var json = await meResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("editor@test.local", json.GetProperty("email").GetString());
+        var roles = json.GetProperty("roles").EnumerateArray().Select(r => r.GetString()).ToList();
+        Assert.Contains("Editor", roles);
+    }
+
+    [Fact]
+    public async Task Logout_AuthenticatedUser_InvalidatesSession()
+    {
+        var client = _factory.CreateCookieClient();
+        var loginResponse = await client.PostAsJsonAsync("/api/auth/login", new LoginDto
+        {
+            Email = "editor@test.local",
+            Password = "Test123!"
+        });
+        loginResponse.EnsureSuccessStatusCode();
+
+        var logoutResponse = await client.PostAsync("/api/auth/logout", null);
+        var meAfterLogout = await client.GetAsync("/api/auth/me");
+
+        Assert.Equal(HttpStatusCode.OK, logoutResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, meAfterLogout.StatusCode);
+    }
+
+    [Fact]
+    public async Task Post_WithoutCsrfToken_ReturnsBadRequest()
+    {
+        var rawClient = _factory.CreateRawCookieClient();
+        var response = await rawClient.PostAsJsonAsync("/api/auth/login", new LoginDto
+        {
+            Email = "editor@test.local",
+            Password = "Test123!"
+        });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
 }

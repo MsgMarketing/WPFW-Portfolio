@@ -1,0 +1,105 @@
+name: Portfolio CI en CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  verify:
+    name: Controleren en testen
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository ophalen
+        uses: actions/checkout@v4
+
+      - name: .NET 9 SDK installeren
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Backend testen uitvoeren
+        run: dotnet test --configuration Release
+
+      - name: Node.js 22 installeren
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend packages installeren en bouwen
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+  publish:
+    name: Container images bouwen en pushen
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.ENABLE_AZURE_DEPLOYMENT == 'true'
+    runs-on: ubuntu-latest
+    environment: azure
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Repository ophalen
+        uses: actions/checkout@v4
+
+      - name: Commit-tag bepalen
+        id: meta
+        run: echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Inloggen bij Azure via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Inloggen bij Azure Container Registry
+        run: az acr login --name "${{ vars.ACR_NAME }}"
+
+      - name: API-image bouwen en pushen
+        run: |
+          docker build -f PortfolioBackend/Dockerfile -t "${{ vars.ACR_LOGIN_SERVER }}/portfolio-api:${{ steps.meta.outputs.tag }}" .
+          docker push "${{ vars.ACR_LOGIN_SERVER }}/portfolio-api:${{ steps.meta.outputs.tag }}"
+
+      - name: Web-image bouwen en pushen
+        run: |
+          docker build -f frontend/Dockerfile -t "${{ vars.ACR_LOGIN_SERVER }}/portfolio-web:${{ steps.meta.outputs.tag }}" .
+          docker push "${{ vars.ACR_LOGIN_SERVER }}/portfolio-web:${{ steps.meta.outputs.tag }}"
+
+  deploy:
+    name: Uitrollen naar Azure Container Apps
+    needs: [verify, publish]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.ENABLE_AZURE_DEPLOYMENT == 'true'
+    runs-on: ubuntu-latest
+    environment: azure
+    steps:
+      - name: Inloggen bij Azure via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: API Container App bijwerken
+        run: |
+          az containerapp update \
+            --name "${{ vars.API_APP }}" \
+            --resource-group "${{ vars.RESOURCE_GROUP }}" \
+            --image "${{ vars.ACR_LOGIN_SERVER }}/portfolio-api:${{ needs.publish.outputs.image_tag }}"
+
+      - name: Web Container App bijwerken
+        run: |
+          az containerapp update \
+            --name "${{ vars.WEB_APP }}" \
+            --resource-group "${{ vars.RESOURCE_GROUP }}" \
+            --image "${{ vars.ACR_LOGIN_SERVER }}/portfolio-web:${{ needs.publish.outputs.image_tag }}"

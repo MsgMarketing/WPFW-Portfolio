@@ -1,4 +1,7 @@
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PortfolioBackend.Data;
 using PortfolioBackend.Services;
@@ -6,13 +9,17 @@ using PortfolioBackend.Services.Interfaces;
 
 var builder = WebApplication.CreateBuilder(args);
 
+var connection = builder.Configuration.GetConnectionString("DefaultConnection")
+    ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection ontbreekt.");
+
 // 1. DbContext (SQL Server)
 builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
+    options.UseSqlServer(connection));
 
 // 2. ASP.NET Core Identity met rollen en EF Core store
 builder.Services.AddIdentity<IdentityUser, IdentityRole>(options =>
     {
+        options.User.RequireUniqueEmail = true;
         options.Password.RequireDigit = true;
         options.Password.RequireLowercase = true;
         options.Password.RequireUppercase = true;
@@ -22,12 +29,18 @@ builder.Services.AddIdentity<IdentityUser, IdentityRole>(options =>
     .AddEntityFrameworkStores<AppDbContext>()
     .AddDefaultTokenProviders();
 
-// 3. Cookie-configuratie voor API & toekomstige React SPA (401/403 i.p.v. 302 redirect)
+// 3. Cookie-configuratie (HttpOnly, SameSite=Lax, Secure in productie, 401/403 i.p.v. 302)
+var securePolicy = builder.Environment.IsDevelopment() || builder.Environment.IsEnvironment("Testing")
+    ? CookieSecurePolicy.SameAsRequest
+    : CookieSecurePolicy.Always;
+
 builder.Services.ConfigureApplicationCookie(options =>
 {
+    options.Cookie.Name = "Portfolio.Session";
     options.Cookie.HttpOnly = true;
-    options.Cookie.SameSite = SameSiteMode.None;
-    options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+    options.Cookie.SameSite = SameSiteMode.Lax;
+    options.Cookie.SecurePolicy = securePolicy;
+    options.ExpireTimeSpan = TimeSpan.FromHours(2);
     options.Events.OnRedirectToLogin = context =>
     {
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
@@ -40,36 +53,89 @@ builder.Services.ConfigureApplicationCookie(options =>
     };
 });
 
-// 4. CORS voorbereiding voor toekomstige React SPA
-builder.Services.AddCors(options =>
+// 4. CSRF-bescherming (Antiforgery) + Data Protection keys in database
+builder.Services.AddAntiforgery(options =>
 {
-    options.AddPolicy("SpaPolicy", policy =>
-    {
-        policy.WithOrigins("http://localhost:5173", "http://localhost:3000")
-              .AllowAnyHeader()
-              .AllowAnyMethod()
-              .AllowCredentials();
-    });
+    options.HeaderName = "X-CSRF-TOKEN";
+    options.Cookie.Name = "Portfolio.Antiforgery";
+    options.Cookie.HttpOnly = true;
+    options.Cookie.SameSite = SameSiteMode.Lax;
+    options.Cookie.SecurePolicy = securePolicy;
 });
 
-// 5. Dependency Injection voor Services
+builder.Services.AddDataProtection()
+    .SetApplicationName("WPFW-Portfolio")
+    .PersistKeysToDbContext<AppDbContext>();
+
+// 5. Dependency Injection voor Services & Controllers met globale CSRF-validatie op schrijfacties
 builder.Services.AddScoped<IProjectService, ProjectService>();
 builder.Services.AddScoped<IBlogpostService, BlogpostService>();
 
-builder.Services.AddControllers();
+builder.Services.AddControllersWithViews(options =>
+    options.Filters.Add(new AutoValidateAntiforgeryTokenAttribute()));
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
+// Forwarded headers voor hosting achter reverse proxy (Azure Container Apps / Nginx)
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
 var app = builder.Build();
 
-// 6. Seed rollen (Gast, Editor, Admin) en lokale testaccounts (alleen bij relationele DB)
+app.UseForwardedHeaders();
+
+// 6. Seed rollen (Gast, Editor, Admin), lokale testaccounts & optionele CLI-roltoekenning
 using (var scope = app.Services.CreateScope())
 {
     var services = scope.ServiceProvider;
     var dbContext = services.GetRequiredService<AppDbContext>();
-    if (dbContext.Database.IsRelational())
+
+    if (dbContext.Database.IsRelational() && !app.Environment.IsEnvironment("Testing"))
     {
+        await dbContext.Database.MigrateAsync();
         await DbInitializer.SeedRolesAndUsersAsync(services, app.Configuration);
+    }
+    else
+    {
+        var roleManager = services.GetRequiredService<RoleManager<IdentityRole>>();
+        foreach (var role in new[] { "Gast", "Editor", "Admin" })
+        {
+            if (!await roleManager.RoleExistsAsync(role))
+            {
+                await roleManager.CreateAsync(new IdentityRole(role));
+            }
+        }
+    }
+
+    // Vertrouwde beheerhandeling voor Azure: --grant-user <email> --grant-role <Editor|Admin>
+    if (builder.Configuration["grant-user"] is { } grantEmail)
+    {
+        var grantRole = builder.Configuration["grant-role"];
+        if (grantRole is not ("Editor" or "Admin"))
+        {
+            throw new InvalidOperationException("Kies Editor of Admin voor --grant-role.");
+        }
+
+        var userManager = services.GetRequiredService<UserManager<IdentityUser>>();
+        var targetUser = await userManager.FindByEmailAsync(grantEmail)
+            ?? throw new InvalidOperationException($"Gebruiker '{grantEmail}' niet gevonden. Registreer eerst via de website.");
+
+        if (!await userManager.IsInRoleAsync(targetUser, grantRole))
+        {
+            var roleResult = await userManager.AddToRoleAsync(targetUser, grantRole);
+            if (!roleResult.Succeeded)
+            {
+                throw new InvalidOperationException("Rol toekennen is mislukt.");
+            }
+        }
+
+        Console.WriteLine($"Rol '{grantRole}' succesvol toegekend aan '{grantEmail}'.");
+        return;
     }
 }
 
@@ -78,9 +144,10 @@ if (app.Environment.IsDevelopment())
     app.UseSwagger();
     app.UseSwaggerUI();
 }
-
-app.UseHttpsRedirection();
-app.UseCors("SpaPolicy");
+else
+{
+    app.UseHsts();
+}
 
 app.UseAuthentication();
 app.UseAuthorization();
