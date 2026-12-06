@@ -79,7 +79,7 @@ export default function App() {
 
       <footer className="footer">
         <div className="container">
-          WPFW Portfolio — Muhammed Gezer
+          WPFW Portfolio — Muhammed Gezer (v2)
         </div>
       </footer>
     </div>
